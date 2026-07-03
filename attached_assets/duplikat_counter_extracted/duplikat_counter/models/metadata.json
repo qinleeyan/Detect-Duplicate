@@ -13,10 +13,10 @@
   ],
   "minilm_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
   "model_paths": {
-    "xgb": "/home/runner/workspace/duplikat_counter/models/xgboost_duplikat.json",
-    "faiss": "/home/runner/workspace/duplikat_counter/models/faiss_hnsw.index",
-    "ids": "/home/runner/workspace/duplikat_counter/models/master_ids.csv",
-    "onnx": "/home/runner/workspace/duplikat_counter/models/minilm.onnx"
+    "xgb": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/xgboost_duplikat.json",
+    "faiss": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/faiss_hnsw.index",
+    "ids": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/master_ids.csv",
+    "onnx": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/minilm.onnx"
   },
   "thresholds": {
     "merge": 0.95,
