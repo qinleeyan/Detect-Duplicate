@@ -1,17 +1,25 @@
 """
 Langkah 2 — Ekstrak, Bersihkan, dan Deduplikasi Data dari File Excel
 ====================================================================
-Alur:
-  1. Tarik kolom Nama + HP dari semua sheet yang relevan
-  2. Terapkan Tukang Sapu (regex bersih)
-  3. DEDUPLIKASI: satu pasien (HP unik) → satu baris master
-     - Nama dipilih: yang paling panjang / paling informatif
-     - Sumber digabung: "DM|Event|Form|CEKAT|VIA"
-  4. Laporan duplikat lintas-sumber disimpan ke data/laporan_duplikat.csv
+MODE: AUTO-DISCOVERY — tidak perlu edit kode kalau ada leads source baru.
+
+Cara kerja:
+  1. Scan SEMUA file .xlsx di ASSETS_DIR secara otomatis
+  2. Tiap sheet dicek: punya kolom Nama + HP? → ikut diproses
+  3. Sheet non-leads (summary, helper, odoo, pivot, dll.) di-skip otomatis
+  4. Tukang Sapu diterapkan ke semua data
+  5. Deduplikasi: satu HP = satu baris master
+  6. Laporan duplikat lintas-sumber disimpan
+
+Cara tambah leads source baru:
+  → Cukup taruh file .xlsx ke dalam ASSETS_DIR
+  → Jalankan ulang script ini — auto-terdeteksi
 
 Output:
-  data/master_bersih.csv       — master unik (satu baris per pasien)
-  data/laporan_duplikat.csv    — pasien yang muncul di >1 sumber
+  data/master_bersih_raw.csv   — pre-dedup, untuk step 3 (training pairs)
+  data/master_bersih.csv       — post-dedup, untuk step 4/6 (FAISS)
+  data/laporan_duplikat.csv    — pasien di >1 sumber (Kategori A/B)
+  data/log_sheet_ditemukan.csv — audit: sheet mana saja yang diproses
 """
 
 import os
@@ -38,118 +46,187 @@ ASSETS_DIR = os.path.join(BASE_DIR, "attached_assets")
 OUT_DIR    = os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(OUT_DIR, exist_ok=True)
 
-# Label singkat per sumber (untuk kolom sumber_gabung)
-LABEL_MAP = {
-    "MEC LEADS DM":        "DM",
-    "MEC LEADS EVENT":     "EVENT",
-    "Master Data (Form)":  "FORM",
-    "CEKAT":               "CEKAT",
-    "Appointment":         "VIA",
-    "VIA":                 "VIA",
-    "Master Leads Event":  "EVENT",
-}
-
-def _label_sumber(sheet_name: str) -> str:
-    """Beri label singkat berdasarkan nama sheet."""
-    for keyword, label in LABEL_MAP.items():
-        if keyword.lower() in sheet_name.lower():
-            return label
-    return sheet_name[:12]   # fallback: 12 char pertama
-
-# Daftar sumber: (prefix_file, nama_sheet, kolom_nama, kolom_hp, header_row)
-SUMBER_DATA = [
-    ("Copy_of_MEC_-_Laporan_Kasir_x_Leads", "MEC LEADS DM 2024 - Present",    "Name",        "Phone",        0),
-    ("Copy_of_MEC_-_Laporan_Kasir_x_Leads", "MEC LEADS EVENT 2025 - Present",  "Name",        "Phone",        0),
-    ("Copy_of_MEC_-_Leads_-_New",           "Master Data (Form)",               "Name",        "Phone",        0),
-    ("Copy_of_MEC_-_Leads_-_New",           "CEKAT (WA)",                       "Name",        "Phone",        0),
-    ("MEC_-_Leads_Event",                   "Master Leads Event",               "Name",        "Phone",        0),
-    ("MEC_-_VIA_-_Appointment_Form",        None,                               "Full Name",   "Phone Number", 0),
+# ── Kolom yang diakui sebagai Nama ──────────────────────────────
+NAME_KEYWORDS = [
+    "name", "full name", "fullname", "nama", "nama pasien",
+    "nama_pasien", "patient name", "customer name",
 ]
 
+# ── Kolom yang diakui sebagai HP ────────────────────────────────
+HP_KEYWORDS = [
+    "phone", "phone number", "phonenumber", "hp", "no hp",
+    "no. hp", "nomor hp", "telp", "telepon", "wa", "whatsapp",
+    "mobile", "handphone", "nohp",
+]
 
-# ─────────────────────────── HELPERS ────────────────────────────
+# ── Sheet yang PASTI bukan leads — di-skip tanpa cek kolom ──────
+# Tambah keyword baru di sini kalau ada sheet non-leads baru.
+SKIP_SHEET_KEYWORDS = [
+    "summary", "helper", "odoo", "pivot", "chart", "target",
+    "setup", "sheet10", "sheet18", "avg", "control", "copy of laporan",
+    "import", "mt -", "laporan kasir x leads jan",  # sheet kasir bukan leads
+    "2025 leads",                                    # format berbeda
+]
 
-def _cari_file_excel(prefix: str, assets_dir: str) -> str | None:
-    matches = sorted(glob.glob(os.path.join(assets_dir, f"{prefix}*.xlsx")))
-    return matches[-1] if matches else None
+# ── Pemetaan keyword → label singkat sumber ──────────────────────
+# Urutan penting: keyword lebih spesifik di atas
+LABEL_MAP = [
+    ("cekat",        "CEKAT"),
+    ("via",          "VIA"),
+    ("appointment",  "VIA"),
+    ("event",        "EVENT"),
+    ("leads event",  "EVENT"),
+    ("dm",           "DM"),
+    ("leads dm",     "DM"),
+    ("master data",  "FORM"),
+    ("form",         "FORM"),
+    ("referral",     "REFERRAL"),
+    ("kasir",        "KASIR"),
+]
+
+def _label_dari_sheet(file_name: str, sheet_name: str) -> str:
+    """Beri label singkat berdasarkan nama file + sheet."""
+    teks = (file_name + " " + sheet_name).lower()
+    for keyword, label in LABEL_MAP:
+        if keyword in teks:
+            return label
+    # Fallback: 10 karakter pertama sheet
+    return sheet_name.strip()[:10]
 
 
-def _cari_kolom(available: list, target: str) -> str | None:
-    for c in available:
-        if str(c).strip() == target:
-            return c
-    target_low = target.lower()
-    for c in available:
-        if str(c).strip().lower() == target_low:
-            return c
+# ─────────────────────────── DETEKSI KOLOM ──────────────────────
+
+def _cari_kolom(columns: list, keywords: list) -> str | None:
+    """
+    Cari kolom yang paling cocok dari daftar keywords.
+    Coba exact match dulu → lalu partial match → lalu substring.
+    """
+    col_lower = {str(c).strip().lower(): c for c in columns}
+
+    # 1. Exact match
+    for kw in keywords:
+        if kw in col_lower:
+            return col_lower[kw]
+
+    # 2. Starts-with match
+    for kw in keywords:
+        for clow, corig in col_lower.items():
+            if clow.startswith(kw) or kw.startswith(clow):
+                return corig
+
+    # 3. Substring match
+    for kw in keywords:
+        for clow, corig in col_lower.items():
+            if kw in clow or clow in kw:
+                return corig
+
     return None
 
 
-def _cari_sheet_hp(xl: pd.ExcelFile, kata_kunci=("phone", "hp", "telp", "wa")):
-    for sheet in xl.sheet_names:
+def _sheet_di_skip(sheet_name: str) -> bool:
+    """True jika nama sheet mengandung keyword non-leads."""
+    sn = sheet_name.strip().lower()
+    return any(kw in sn for kw in SKIP_SHEET_KEYWORDS)
+
+
+# ─────────────────────────── AUTO-DISCOVERY ─────────────────────
+
+def discover_semua_sheet(assets_dir: str) -> list[dict]:
+    """
+    Scan semua .xlsx di assets_dir, kembalikan daftar sheet
+    yang punya kolom Nama + HP dan bukan sheet non-leads.
+
+    Returns
+    -------
+    list of dict: {file, sheet, col_nama, col_hp, label}
+    """
+    hasil = []
+    xlsx_files = sorted(glob.glob(os.path.join(assets_dir, "*.xlsx")))
+
+    if not xlsx_files:
+        print(f"[WARN] Tidak ada file .xlsx di {assets_dir}")
+        return hasil
+
+    print(f"Ditemukan {len(xlsx_files)} file .xlsx:\n")
+
+    for fpath in xlsx_files:
+        fname = os.path.basename(fpath)
         try:
-            df_peek = xl.parse(sheet, nrows=3)
-            cols_lower = [str(c).lower() for c in df_peek.columns]
-            if any(k in " ".join(cols_lower) for k in kata_kunci):
-                return sheet
-        except Exception:
+            xl = pd.ExcelFile(fpath)
+        except Exception as e:
+            print(f"  [ERROR] Tidak bisa buka {fname}: {e}")
             continue
-    return xl.sheet_names[0]
+
+        print(f"  📂 {fname}")
+        for sheet in xl.sheet_names:
+            # Skip sheet non-leads
+            if _sheet_di_skip(sheet):
+                print(f"      ↳ [SKIP] {sheet}")
+                continue
+
+            try:
+                # Baca 5 baris untuk deteksi kolom (cepat)
+                df_peek = xl.parse(sheet, nrows=5)
+                if df_peek.empty or len(df_peek.columns) < 2:
+                    continue
+
+                cols = list(df_peek.columns)
+                col_nama = _cari_kolom(cols, NAME_KEYWORDS)
+                col_hp   = _cari_kolom(cols, HP_KEYWORDS)
+
+                if col_hp is None:
+                    # Tidak ada kolom HP → bukan sheet leads
+                    continue
+
+                label = _label_dari_sheet(fname, sheet)
+                print(f"      ✓  {sheet}  →  nama='{col_nama or '(kosong)'}' | hp='{col_hp}' | label={label}")
+                hasil.append({
+                    "file":      fpath,
+                    "file_name": fname,
+                    "sheet":     sheet,
+                    "col_nama":  col_nama,
+                    "col_hp":    col_hp,
+                    "label":     label,
+                })
+            except Exception as e:
+                print(f"      ✗  {sheet}: {e}")
+                continue
+
+        print()
+
+    return hasil
 
 
-# ─────────────────────────── EKSTRAK ────────────────────────────
+# ─────────────────────────── EKSTRAK SATU SHEET ─────────────────
 
-def ekstrak_satu_sumber(prefix, sheet_name, col_nama, col_hp, header_row):
-    file_path = _cari_file_excel(prefix, ASSETS_DIR)
-    if file_path is None:
-        print(f"  [SKIP] Tidak ada file dengan prefix '{prefix}'")
-        return pd.DataFrame()
-
-    file_name = os.path.basename(file_path)
+def ekstrak_sheet(info: dict) -> pd.DataFrame:
+    """Tarik kolom Nama + HP dari satu sheet, return DataFrame."""
     try:
-        xl = pd.ExcelFile(file_path)
-
-        target_sheet = sheet_name or _cari_sheet_hp(xl)
-        if target_sheet not in xl.sheet_names:
-            target_low = (target_sheet or "").lower()
-            fallback = next((s for s in xl.sheet_names if s.lower() == target_low), None)
-            if fallback:
-                target_sheet = fallback
-            else:
-                print(f"  [SKIP] Sheet '{target_sheet}' tidak ada di {file_name}")
-                return pd.DataFrame()
-
-        df = xl.parse(target_sheet, header=header_row)
-        available = list(df.columns)
-
-        col_n = _cari_kolom(available, col_nama)
-        col_h = _cari_kolom(available, col_hp)
-
-        if col_n is None and col_h is None:
-            print(f"  [SKIP] Kolom '{col_nama}'/'{col_hp}' tidak ada di {file_name}>{target_sheet}")
-            return pd.DataFrame()
+        xl  = pd.ExcelFile(info["file"])
+        df  = xl.parse(info["sheet"])
+        col_n = info["col_nama"]
+        col_h = info["col_hp"]
 
         rows = []
         for _, row in df.iterrows():
-            nama_raw = row.get(col_n, "") if col_n else ""
-            hp_raw   = row.get(col_h, "") if col_h else ""
+            nama_raw = str(row.get(col_n, "") or "") if col_n else ""
+            hp_raw   = str(row.get(col_h, "") or "")
+            if pd.isna(row.get(col_h)):
+                hp_raw = ""
+            if col_n and pd.isna(row.get(col_n)):
+                nama_raw = ""
+            if not nama_raw.strip() and not hp_raw.strip():
+                continue
             rows.append({
-                "nama_raw": str(nama_raw) if pd.notna(nama_raw) else "",
-                "hp_raw":   str(hp_raw)   if pd.notna(hp_raw)   else "",
-                "sumber":   f"{file_name}|{target_sheet}",
-                "label":    _label_sumber(target_sheet),
+                "nama_raw": nama_raw.strip(),
+                "hp_raw":   hp_raw.strip(),
+                "sumber":   f"{info['file_name']}|{info['sheet']}",
+                "label":    info["label"],
             })
 
-        result = pd.DataFrame(rows)
-        result = result[
-            (result["nama_raw"].str.strip() != "") |
-            (result["hp_raw"].str.strip()   != "")
-        ]
-        print(f"  [OK]  {file_name}>{target_sheet}: {len(result)} baris")
-        return result
-
+        return pd.DataFrame(rows)
     except Exception as e:
-        print(f"  [ERROR] {file_name}>{sheet_name}: {e}")
+        print(f"  [ERROR] {info['file_name']}>{info['sheet']}: {e}")
         return pd.DataFrame()
 
 
@@ -175,91 +252,74 @@ def bersihkan_master(df_raw: pd.DataFrame) -> pd.DataFrame:
 # ─────────────────────────── DEDUPLIKASI ────────────────────────
 
 def _pilih_nama_terbaik(nama_list: list) -> str:
-    """
-    Dari daftar nama untuk HP yang sama, pilih yang paling informatif:
-    - Bukan kosong
-    - Paling panjang (cenderung paling lengkap)
-    - Tidak mengandung kata noise
-    """
-    noise = {"no name", "noname", "test", "tes", "none", "null", "-", "bismillah"}
-    kandidat = [n for n in nama_list if n.strip() and n.strip().lower() not in noise]
-    if not kandidat:
-        return ""
-    return max(kandidat, key=lambda n: len(n))
+    noise = {"no name", "noname", "test", "tes", "none", "null",
+             "-", "--", "bismillah", "na", "n/a"}
+    kandidat = [n for n in nama_list
+                if n.strip() and n.strip().lower() not in noise]
+    return max(kandidat, key=len) if kandidat else ""
 
 
 def deduplikasi(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Deduplikasi berdasarkan hp_bersih.
-
-    Returns
-    -------
-    master_unik    : DataFrame — satu baris per HP unik
-    laporan_duplikat: DataFrame — pasien yang muncul di >1 sumber (untuk review)
-    """
-    # Hanya baris dengan HP valid
     df_valid   = df[df["valid"] == True].copy()
     df_invalid = df[df["valid"] == False].copy()
 
-    master_unik_rows    = []
-    laporan_duplikat_rows = []
+    master_rows   = []
+    laporan_rows  = []
 
     for hp, group in df_valid.groupby("hp_bersih"):
         nama_list    = list(group["nama_bersih"])
-        label_list   = list(group["label"].unique())
+        label_list   = sorted(set(group["label"].tolist()))
         sumber_list  = list(group["sumber"].unique())
-
         nama_terbaik = _pilih_nama_terbaik(nama_list)
-        jumlah_entry = len(group)
-        jumlah_sumber = len(label_list)
+        n_sumber     = len(label_list)
+        n_entri      = len(group)
+        nama_varian  = " / ".join(sorted(set(n for n in nama_list if n))) \
+                       if len(set(n for n in nama_list if n)) > 1 else ""
 
-        master_unik_rows.append({
-            "nama_bersih":    nama_terbaik,
-            "hp_bersih":      hp,
-            "valid":          True,
-            "jumlah_sumber":  jumlah_sumber,
-            "sumber_gabung":  " | ".join(sorted(set(label_list))),
-            "sumber_detail":  " ;; ".join(sumber_list),
-            "nama_varian":    " / ".join(sorted(set(n for n in nama_list if n))) if len(set(n for n in nama_list if n)) > 1 else "",
+        master_rows.append({
+            "nama_bersih":   nama_terbaik,
+            "hp_bersih":     hp,
+            "valid":         True,
+            "jumlah_sumber": n_sumber,
+            "sumber_gabung": " | ".join(label_list),
+            "sumber_detail": " ;; ".join(sumber_list),
+            "nama_varian":   nama_varian,
         })
 
-        # Kategori untuk laporan
-        if jumlah_sumber >= 4:
-            kategori = "A - 4+ Leads"
-        elif jumlah_sumber >= 2:
-            kategori = "B - Multi Leads"
+        if n_sumber >= 4:
+            kategori = "A — 4+ Leads (Paling Parah)"
+        elif n_sumber >= 2:
+            kategori = "B — Multi Leads"
         else:
-            kategori = "C - Single"
+            kategori = "C — Single Source"
 
-        if jumlah_sumber >= 2:
-            laporan_duplikat_rows.append({
+        if n_sumber >= 2:
+            laporan_rows.append({
                 "nama_bersih":   nama_terbaik,
                 "hp_bersih":     hp,
-                "total_entri":   jumlah_entry,
-                "total_sumber":  jumlah_sumber,
-                "sumber_gabung": " | ".join(sorted(set(label_list))),
-                "nama_varian":   " / ".join(sorted(set(n for n in nama_list if n))),
+                "total_entri":   n_entri,
+                "total_sumber":  n_sumber,
+                "sumber_gabung": " | ".join(label_list),
+                "nama_varian":   nama_varian,
                 "kategori":      kategori,
             })
 
-    # Gabung baris invalid (tidak punya HP valid) — deduplikasi by nama saja
-    invalid_rows = []
+    # Baris tanpa HP valid — dedup by nama saja
     for nama, grp in df_invalid.groupby("nama_bersih"):
         if not nama:
             continue
-        invalid_rows.append({
-            "nama_bersih":    nama,
-            "hp_bersih":      "",
-            "valid":          False,
-            "jumlah_sumber":  len(grp["label"].unique()),
-            "sumber_gabung":  " | ".join(sorted(set(grp["label"].tolist()))),
-            "sumber_detail":  " ;; ".join(list(grp["sumber"].unique())),
-            "nama_varian":    "",
+        master_rows.append({
+            "nama_bersih":   nama,
+            "hp_bersih":     "",
+            "valid":         False,
+            "jumlah_sumber": len(grp["label"].unique()),
+            "sumber_gabung": " | ".join(sorted(set(grp["label"].tolist()))),
+            "sumber_detail": " ;; ".join(list(grp["sumber"].unique())),
+            "nama_varian":   "",
         })
 
-    master_unik = pd.DataFrame(master_unik_rows + invalid_rows)
-    laporan     = pd.DataFrame(laporan_duplikat_rows)
-
+    master_unik = pd.DataFrame(master_rows)
+    laporan     = pd.DataFrame(laporan_rows)
     if not laporan.empty:
         laporan = laporan.sort_values(
             ["total_sumber", "total_entri"], ascending=False
@@ -272,80 +332,92 @@ def deduplikasi(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 def main():
     print("=" * 65)
-    print("LANGKAH 2: Ekstrak, Bersihkan & Deduplikasi Data Excel")
+    print("LANGKAH 2: Auto-Discovery → Bersihkan → Deduplikasi")
     print("=" * 65)
-    print(f"\nMencari file di: {ASSETS_DIR}\n")
+    print(f"\nFolder sumber: {ASSETS_DIR}")
+    print("(Taruh file .xlsx baru di folder ini → auto-terdeteksi)\n")
+    print("-" * 65)
 
+    # ── 1. Temukan semua sheet yang punya nama+HP ─────────────────
+    sheet_list = discover_semua_sheet(ASSETS_DIR)
+
+    if not sheet_list:
+        print("[ERROR] Tidak ada sheet leads yang ditemukan.")
+        return
+
+    # Simpan log sheet yang diproses
+    log_df = pd.DataFrame([{
+        "file": s["file_name"], "sheet": s["sheet"],
+        "col_nama": s["col_nama"], "col_hp": s["col_hp"], "label": s["label"],
+    } for s in sheet_list])
+    log_path = os.path.join(OUT_DIR, "log_sheet_ditemukan.csv")
+    log_df.to_csv(log_path, index=False)
+    print(f"[LOG] {len(sheet_list)} sheet aktif → {log_path}\n")
+    print("-" * 65)
+
+    # ── 2. Ekstrak semua ─────────────────────────────────────────
+    print("\nEkstrak data dari semua sheet...\n")
     semua = []
-    for (prefix, sheet_name, col_nama, col_hp, hdr) in SUMBER_DATA:
-        display = f"{prefix}* > {sheet_name or '(auto-detect)'}"
-        print(f"Memproses: {display}")
-        df_src = ekstrak_satu_sumber(prefix, sheet_name, col_nama, col_hp, hdr)
+    for info in sheet_list:
+        df_src = ekstrak_sheet(info)
         if not df_src.empty:
+            print(f"  {info['file_name']}>{info['sheet']}: {len(df_src):,} baris")
             semua.append(df_src)
 
     if not semua:
-        print("\n[ERROR] Tidak ada data yang berhasil diekstrak.")
+        print("[ERROR] Tidak ada data yang berhasil diekstrak.")
         return
 
-    # ── Gabung ──────────────────────────────────────────────────
     master_raw = pd.concat(semua, ignore_index=True)
-    print(f"\nTotal baris mentah (semua sumber, sebelum bersih): {len(master_raw):,}")
+    print(f"\nTotal baris mentah (semua sumber): {len(master_raw):,}")
 
-    # ── Tukang Sapu ─────────────────────────────────────────────
+    # ── 3. Tukang Sapu ───────────────────────────────────────────
     print("\nMenerapkan Tukang Sapu (regex bersih)...")
     master_bersih_raw = bersihkan_master(master_raw)
 
-    n_swap    = master_bersih_raw["swap_terjadi"].sum()
-    n_valid   = master_bersih_raw["valid"].sum()
-    n_invalid = len(master_bersih_raw) - n_valid
+    n_swap   = master_bersih_raw["swap_terjadi"].sum()
+    n_valid  = master_bersih_raw["valid"].sum()
+    print(f"  → Swap nama↔HP : {n_swap:,}")
+    print(f"  → HP valid     : {n_valid:,}")
+    print(f"  → HP tidak valid: {len(master_bersih_raw) - n_valid:,}")
 
-    print(f"  → Swap nama↔HP terjadi : {n_swap:,}")
-    print(f"  → HP valid (mobile)    : {n_valid:,}")
-    print(f"  → HP tidak valid/kosong: {n_invalid:,}")
-
-    # ── DEDUPLIKASI ──────────────────────────────────────────────
-    print("\nMendeduplikasi (satu HP = satu baris)...")
+    # ── 4. Deduplikasi ───────────────────────────────────────────
+    print("\nDeduplikasi (satu HP = satu baris)...")
     master_unik, laporan = deduplikasi(master_bersih_raw)
 
-    n_unik        = len(master_unik)
-    n_valid_unik  = master_unik["valid"].sum()
-    n_multi       = len(laporan)
-    n_kat_a       = laporan[laporan["kategori"].str.startswith("A")].shape[0] if not laporan.empty else 0
-    n_kat_b       = laporan[laporan["kategori"].str.startswith("B")].shape[0] if not laporan.empty else 0
+    n_unik   = len(master_unik)
+    n_kat_a  = laporan[laporan["kategori"].str.startswith("A")].shape[0] if not laporan.empty else 0
+    n_kat_b  = laporan[laporan["kategori"].str.startswith("B")].shape[0] if not laporan.empty else 0
 
-    print(f"  → Total pasien unik    : {n_unik:,}")
-    print(f"  → HP valid unik        : {n_valid_unik:,}")
-    print(f"  → Pasien di >1 sumber  : {n_multi:,}")
-    print(f"     Kategori A (4+ lead): {n_kat_a:,}  ← paling parah")
-    print(f"     Kategori B (2-3 lead): {n_kat_b:,}")
+    print(f"  → Pasien unik       : {n_unik:,}")
+    print(f"  → Multi-sumber      : {len(laporan):,}")
+    print(f"     Kategori A (4+)  : {n_kat_a:,}  ← paling parah")
+    print(f"     Kategori B (2-3) : {n_kat_b:,}")
 
-    # ── Simpan ───────────────────────────────────────────────────
-    out_raw     = os.path.join(OUT_DIR, "master_bersih_raw.csv")   # pre-dedup, untuk training step 3
-    out_master  = os.path.join(OUT_DIR, "master_bersih.csv")        # post-dedup, untuk FAISS step 4/6
+    # ── 5. Simpan ────────────────────────────────────────────────
+    out_raw     = os.path.join(OUT_DIR, "master_bersih_raw.csv")
+    out_master  = os.path.join(OUT_DIR, "master_bersih.csv")
     out_laporan = os.path.join(OUT_DIR, "laporan_duplikat.csv")
 
-    # master_bersih_raw.csv — semua baris (sebelum dedup), dipakai step 3 untuk pasangan training
     master_bersih_raw[["nama_bersih","hp_bersih","valid","sumber","label"]].to_csv(out_raw, index=False)
-    print(f"\n[SAVED] {out_raw}  ({len(master_bersih_raw):,} baris, pre-dedup — untuk training)")
+    print(f"\n[SAVED] master_bersih_raw.csv  → {len(master_bersih_raw):,} baris (untuk training)")
 
-    # master_bersih.csv — satu baris per HP (post-dedup), dipakai FAISS
     master_unik.to_csv(out_master, index=False)
-    print(f"[SAVED] {out_master}  ({n_unik:,} baris unik — untuk FAISS)")
+    print(f"[SAVED] master_bersih.csv       → {n_unik:,} baris unik (untuk FAISS)")
 
     if not laporan.empty:
         laporan.to_csv(out_laporan, index=False)
-        print(f"[SAVED] {out_laporan}  ({n_multi:,} baris perlu perhatian)")
+        print(f"[SAVED] laporan_duplikat.csv    → {len(laporan):,} kasus perlu perhatian")
 
-    # ── Preview laporan duplikat ─────────────────────────────────
+    print(f"[SAVED] log_sheet_ditemukan.csv → {len(sheet_list)} sheet diproses")
+
+    # ── 6. Preview ───────────────────────────────────────────────
     if not laporan.empty:
-        print("\n--- TOP 10 PASIEN LINTAS SUMBER (untuk review) ---")
+        print("\n--- TOP 10 PASIEN LINTAS SUMBER ---")
         print(laporan[["nama_bersih","hp_bersih","total_entri","sumber_gabung","kategori"]]
               .head(10).to_string(index=False))
 
-    print("\n--- Preview 5 baris master unik ---")
-    print(master_unik[["nama_bersih","hp_bersih","sumber_gabung","nama_varian"]]
-          .head(5).to_string(index=False))
+    print(f"\n✅ Selesai! Leads source baru? Taruh xlsx-nya dan jalankan ulang script ini.")
 
 
 if __name__ == "__main__":
