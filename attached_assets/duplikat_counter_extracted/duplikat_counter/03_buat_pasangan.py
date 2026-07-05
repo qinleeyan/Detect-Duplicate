@@ -28,8 +28,11 @@ BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR  = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-MASTER_CSV     = os.path.join(DATA_DIR, "master_bersih.csv")
-OUTPUT_CSV     = os.path.join(DATA_DIR, "dataset_pasangan.csv")
+# Pakai RAW (pre-dedup) agar ada banyak pasangan positif (HP sama, beda sumber)
+# Jika raw tidak ada (pipeline lama), fallback ke master_bersih.csv
+_RAW_CSV   = os.path.join(DATA_DIR, "master_bersih_raw.csv")
+MASTER_CSV = _RAW_CSV if os.path.exists(_RAW_CSV) else os.path.join(DATA_DIR, "master_bersih.csv")
+OUTPUT_CSV = os.path.join(DATA_DIR, "dataset_pasangan.csv")
 
 TARGET_POSITIF = 1000   # pasangan duplikat (Label 1)
 TARGET_NEGATIF = 1000   # pasangan non-duplikat (Label 0)
