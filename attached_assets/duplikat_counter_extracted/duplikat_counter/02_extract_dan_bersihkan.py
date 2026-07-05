@@ -41,9 +41,9 @@ sapu = _mod.sapu
 
 # ─────────────────────────── KONFIGURASI ────────────────────────
 
-BASE_DIR   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ASSETS_DIR = os.path.join(BASE_DIR, "attached_assets")
-OUT_DIR    = os.path.join(os.path.dirname(__file__), "data")
+_HERE      = os.path.dirname(os.path.abspath(__file__))               # .../duplikat_counter/
+ASSETS_DIR = os.path.normpath(os.path.join(_HERE, "..", ".."))         # .../attached_assets/
+OUT_DIR    = os.path.join(_HERE, "data")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 # ── Kolom yang diakui sebagai Nama ──────────────────────────────
