@@ -1,0 +1,32 @@
+{
+  "fitur_cols": [
+    "skor_nama",
+    "skor_hp",
+    "hp_identik",
+    "panjang_nama_a",
+    "panjang_nama_b",
+    "max_skor",
+    "min_skor",
+    "rata_skor",
+    "faiss_cos_sim",
+    "faiss_rank_b_dari_a"
+  ],
+  "minilm_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "model_paths": {
+    "xgb": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/xgboost_duplikat.json",
+    "faiss": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/faiss_hnsw.index",
+    "ids": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/master_ids.csv",
+    "onnx": "/home/runner/workspace/attached_assets/duplikat_counter_extracted/duplikat_counter/models/minilm.onnx"
+  },
+  "thresholds": {
+    "merge": 0.95,
+    "insert": 0.6
+  },
+  "metrics": {
+    "accuracy": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "auc": 1.0
+  }
+}

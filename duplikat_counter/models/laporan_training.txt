@@ -1,0 +1,26 @@
+
+=======================================================
+LAPORAN TRAINING XGBOOST
+=======================================================
+Dataset   : 2000 pasangan (train=1600, test=400)
+Accuracy  : 1.0000
+Precision : 1.0000
+Recall    : 1.0000
+F1-Score  : 1.0000
+ROC-AUC   : 1.0000
+
+--- Classification Report ---
+              precision    recall  f1-score   support
+
+Non-Duplikat       1.00      1.00      1.00       200
+    Duplikat       1.00      1.00      1.00       200
+
+    accuracy                           1.00       400
+   macro avg       1.00      1.00      1.00       400
+weighted avg       1.00      1.00      1.00       400
+
+
+--- Threshold Keputusan ---
+prob >= 0.95 → MERGE  (duplikat pasti)
+prob <  0.60 → INSERT (data baru)
+0.60 <= prob < 0.95 → REVIEW (zona abu-abu)
